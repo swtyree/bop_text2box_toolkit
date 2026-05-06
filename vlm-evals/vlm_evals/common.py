@@ -1567,6 +1567,157 @@ def _append_caption_and_save(pil: Image.Image, caption: str, out_path: Path):
     canvas.save(out_path, format="JPEG", quality=90)
 
 
+def save_debug_sc(
+    image: np.ndarray,
+    intrinsics: list[float],
+    gt_list: list[dict],
+    pred_list: list[dict],
+    query_text: str,
+    metrics_text: str,
+    out_path: str | Path,
+) -> None:
+    """SC (simple_cube) style per-query debug overlay.
+
+    The SC prompt asks the model for three intuitive quantities — center_2d,
+    size_mm, distance_mm — which ``parse_3d_response`` folds into the
+    canonical (R=I, t, size=[s,s,s]) form.  Those three values are trivially
+    recoverable:
+        projected center  →  _project(K, t)
+        distance_mm       →  ‖t‖₂
+        size_mm           →  size[0]
+
+    Overlay:
+      • Faint green  wireframe = GT box (for spatial context)
+      • Faint orange wireframe = pred box (identity rotation, so axis-aligned)
+      • Large green  circle    = GT center projected onto image
+      • Large orange circle    = pred center projected onto image
+      • Yellow connecting line = nearest-GT match per pred
+      • Labels near each dot:  "d=<dist>mm  sz=<size>mm"
+    The metrics strip is extended with per-pair distance and size ratios.
+    """
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    pil = Image.fromarray(image).convert("RGB").copy()
+    W, H = pil.size
+    draw = ImageDraw.Draw(pil)
+    K = _intrinsics_to_K(intrinsics)
+
+    GREEN        = (30, 200, 30)
+    ORANGE       = (255, 140, 0)
+    YELLOW_LINE  = (220, 220, 0)
+    WHITE        = (255, 255, 255)
+    BLACK        = (0, 0, 0)
+    FAINT_GREEN  = (70, 160, 70)
+    FAINT_ORANGE = (200, 120, 50)
+
+    DOT_R = max(7, min(W, H) // 70)
+    font  = _load_font(max(12, W // 75))
+
+    def _t_to_px(t):
+        t_arr = np.asarray(t, dtype=np.float64).reshape(3)
+        if t_arr[2] <= 0:
+            return None
+        px = _project(K, t_arr.reshape(1, 3))[0]
+        return float(px[0]), float(px[1])
+
+    def _geomean_size(size) -> float:
+        s = np.asarray(size, dtype=np.float64)
+        return float(np.cbrt(np.prod(np.maximum(np.abs(s), 1e-9))))
+
+    # Faint wireframe boxes for spatial context
+    for g in gt_list:
+        corners = box_3d_corners(
+            np.asarray(g["R"]).reshape(3, 3),
+            np.asarray(g["t"]).reshape(3),
+            np.asarray(g["size"]).reshape(3),
+        )
+        _draw_3d_box_projection(draw, corners, K, FAINT_GREEN, width=2)
+    for p in pred_list:
+        corners = box_3d_corners(
+            np.asarray(p["R"]).reshape(3, 3),
+            np.asarray(p["t"]).reshape(3),
+            np.asarray(p["size"]).reshape(3),
+        )
+        _draw_3d_box_projection(draw, corners, K, FAINT_ORANGE, width=2)
+
+    # Collect projected pixel centers
+    gt_pxs   = [_t_to_px(g["t"]) for g in gt_list]
+    pred_pxs = [_t_to_px(p["t"]) for p in pred_list]
+
+    # Yellow connecting lines: each pred → its nearest GT center (in pixels)
+    for ppx in pred_pxs:
+        if ppx is None:
+            continue
+        best_gpx, best_d2 = None, float("inf")
+        for gpx in gt_pxs:
+            if gpx is None:
+                continue
+            d2 = (ppx[0] - gpx[0]) ** 2 + (ppx[1] - gpx[1]) ** 2
+            if d2 < best_d2:
+                best_d2, best_gpx = d2, gpx
+        if best_gpx is not None:
+            draw.line([ppx, best_gpx], fill=YELLOW_LINE, width=2)
+
+    # GT center circles + labels
+    for i, (g, gpx) in enumerate(zip(gt_list, gt_pxs)):
+        if gpx is None:
+            continue
+        x, y = gpx
+        draw.ellipse(
+            [x - DOT_R, y - DOT_R, x + DOT_R, y + DOT_R],
+            fill=GREEN, outline=WHITE, width=2,
+        )
+        dist_g = float(np.linalg.norm(np.asarray(g["t"], dtype=np.float64)))
+        sz_g   = _geomean_size(g["size"])
+        lbl = f"gt{i} d={dist_g:.0f} sz={sz_g:.0f}"
+        draw.text((x + DOT_R + 3, y - font.size // 2 + 1), lbl, fill=BLACK, font=font)
+        draw.text((x + DOT_R + 2, y - font.size // 2),     lbl, fill=GREEN, font=font)
+
+    # Pred center circles + labels
+    for i, (p, ppx) in enumerate(zip(pred_list, pred_pxs)):
+        if ppx is None:
+            continue
+        x, y = ppx
+        draw.ellipse(
+            [x - DOT_R, y - DOT_R, x + DOT_R, y + DOT_R],
+            fill=ORANGE, outline=WHITE, width=2,
+        )
+        dist_p = float(np.linalg.norm(np.asarray(p["t"], dtype=np.float64)))
+        sz_p   = float(np.asarray(p["size"], dtype=np.float64)[0])
+        lbl = f"p{i} d={dist_p:.0f} sz={sz_p:.0f}"
+        draw.text((x + DOT_R + 3, y + font.size // 2 + 1), lbl, fill=BLACK, font=font)
+        draw.text((x + DOT_R + 2, y + font.size // 2),     lbl, fill=ORANGE, font=font)
+
+    # Extend metrics strip with per-pair distance / size ratios
+    sc_lines: list[str] = []
+    for i, p in enumerate(pred_list):
+        dist_p = float(np.linalg.norm(np.asarray(p["t"], dtype=np.float64)))
+        sz_p   = float(np.asarray(p["size"], dtype=np.float64)[0])
+        best_j, best_d3 = 0, float("inf")
+        for j, g in enumerate(gt_list):
+            d3 = float(np.linalg.norm(
+                np.asarray(p["t"], dtype=np.float64)
+                - np.asarray(g["t"], dtype=np.float64)
+            ))
+            if d3 < best_d3:
+                best_d3, best_j = d3, j
+        if gt_list:
+            g_best  = gt_list[best_j]
+            dist_g  = float(np.linalg.norm(np.asarray(g_best["t"], dtype=np.float64)))
+            sz_g    = _geomean_size(g_best["size"])
+            ratio_d = dist_p / dist_g if dist_g > 1e-6 else float("nan")
+            ratio_s = sz_p / sz_g if sz_g > 1e-6 else float("nan")
+            sc_lines.append(
+                f"  p{i}→gt{best_j}: "
+                f"dist {dist_p:.0f}/{dist_g:.0f}mm (×{ratio_d:.2f})  "
+                f"size {sz_p:.0f}/{sz_g:.0f}mm (×{ratio_s:.2f})"
+            )
+
+    aug_metrics = (metrics_text + "\n" + "\n".join(sc_lines)) if sc_lines else metrics_text
+    _compose_debug_canvas(pil, query_text, aug_metrics, out_path)
+
+
 def _compose_debug_canvas(
     pil: Image.Image,
     query_text: str,

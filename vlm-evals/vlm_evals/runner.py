@@ -27,6 +27,7 @@ from .common import (
     run_full_eval,
     save_debug_2d,
     save_debug_3d,
+    save_debug_sc,
     save_preds_2d,
     save_preds_3d,
 )
@@ -517,10 +518,11 @@ def run_model(
                 f"AP@25={m3['AP3D@25']:.2f}  AP@50={m3['AP3D@50']:.2f}  "
                 f"AR={m3['AR3D']:.2f}  ACD={_acd_str}"
             )
-            save_debug_3d(img, K, gt_list_3d, pred_3d_parsed,
-                          query_text=prompt3d["user"],
-                          metrics_text=metrics_3d_text,
-                          out_path=debug_dir / f"q{qid:05d}_3d.jpg")
+            _save_fn = save_debug_sc if conv_3d == "cube_uv_dist_mm" else save_debug_3d
+            _save_fn(img, K, gt_list_3d, pred_3d_parsed,
+                     query_text=prompt3d["user"],
+                     metrics_text=metrics_3d_text,
+                     out_path=debug_dir / f"q{qid:05d}_3d.jpg")
 
         # Per-query detailed record for later compilations
         per_query_record = {
