@@ -33,7 +33,7 @@ def main():
                    choices=["A", "B", "C", "M", "MG", "SC"],
                    help="MG = mm_direct + 'guess-anyway' directive (default; "
                         "prevents GPT's monocular-3D refusals). "
-                        "M = mm_direct (80% parse). B = CoT. C = detailed spec. "
+                        "M = mm_direct (80%% parse). B = CoT. C = detailed spec. "
                         "SC = simplified cube: center_2d + size_mm + distance_mm.")
     p.add_argument("--out-dir", type=Path, default=None,
                    help="default: outputs/openai_<style2d>_<style3d>")
@@ -49,6 +49,12 @@ def main():
                         + MODEL_REGISTRY["gpt5.4"]
                         + ". Use 'gpt5.5' to hit GPT-5.5-Pro via the "
                         "NVIDIA gateway (requires NV_API_KEY_GPT5_5).")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Number of parallel worker threads for API calls "
+                        "(default 1 = sequential). Pair with --rpm.")
+    p.add_argument("--rpm", type=int, default=None,
+                   help="Max requests per minute across all workers "
+                        "(None = no rate limit).")
     args = p.parse_args()
 
     load_env()
@@ -94,6 +100,8 @@ def main():
         image_detail=None,   # OpenAI: default detail
         run_tag=f"openai_{model_tag}_2d{args.style_2d}_3d{args.style_3d}",
         api_provider=api_provider,
+        workers=args.workers,
+        rpm=args.rpm,
     )
     print("\n=== Summary ===")
     print(json.dumps(summary["per_sample_avg"], indent=2))

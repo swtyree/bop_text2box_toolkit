@@ -84,6 +84,14 @@ def main() -> None:
                    help="comma-separated query_ids to run")
     p.add_argument("--no-2d", action="store_true")
     p.add_argument("--no-3d", action="store_true")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Number of parallel worker threads for API calls "
+                        "(default 1 = sequential). Pair with --rpm. "
+                        "Note: free-tier quota is 20 req/day; keep workers "
+                        "low and set --rpm accordingly.")
+    p.add_argument("--rpm", type=int, default=None,
+                   help="Max requests per minute across all workers "
+                        "(None = no rate limit).")
     args = p.parse_args()
 
     load_env()
@@ -125,6 +133,8 @@ def main() -> None:
         image_detail=None,           # SDK handles resolution internally
         run_tag=f"gemini_{tag}_2d{args.style_2d}_3d{args.style_3d}",
         api_provider="gemini_sdk",
+        workers=args.workers,
+        rpm=args.rpm,
     )
     print("\n=== Summary ===")
     print(json.dumps(summary["per_sample_avg"], indent=2))

@@ -120,6 +120,14 @@ def main() -> None:
                    help="comma-separated query_ids to run")
     p.add_argument("--no-2d", action="store_true")
     p.add_argument("--no-3d", action="store_true")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Number of parallel worker threads (default 1). "
+                        "For local GPU inference keep this at 1 — multiple "
+                        "concurrent pipeline calls share the same VRAM and "
+                        "will OOM or serialize anyway.")
+    p.add_argument("--rpm", type=int, default=None,
+                   help="Max requests per minute across all workers "
+                        "(None = no rate limit; rarely needed for local GPU).")
     args = p.parse_args()
 
     load_env()
@@ -174,6 +182,8 @@ def main() -> None:
         image_detail=None,        # Gemma uses token_budget, not detail
         run_tag=f"gemma_{tag}_2d{args.style_2d}_3d{args.style_3d}",
         api_provider="gemma_local",
+        workers=args.workers,
+        rpm=args.rpm,
     )
     print("\n=== Summary ===")
     print(json.dumps(summary["per_sample_avg"], indent=2))

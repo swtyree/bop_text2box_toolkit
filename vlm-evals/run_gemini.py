@@ -42,6 +42,14 @@ def main():
     p.add_argument("--no-3d", action="store_true")
     p.add_argument("--flash", action="store_true",
                    help="Use Gemini 3 Flash (default is Gemini 3.1 Pro).")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Number of parallel worker threads for API calls "
+                        "(default 1 = sequential). Pair with --rpm.")
+    p.add_argument("--rpm", type=int, default=None,
+                   help="Max requests per minute across all workers "
+                        "(None = no rate limit). Each API call — including "
+                        "parse-failure retries — counts as one request. "
+                        "Recommended: set to ~80%% of your NVIDIA API quota.")
     args = p.parse_args()
 
     load_env()
@@ -84,6 +92,8 @@ def main():
         angle_unit_3d="deg" if args.style_3d == "EI" else "auto",
         image_detail="high",       # ultra-high-resolution
         run_tag=f"gemini_2d{args.style_2d}_3d{args.style_3d}",
+        workers=args.workers,
+        rpm=args.rpm,
     )
     print("\n=== Summary ===")
     print(json.dumps(summary["per_sample_avg"], indent=2))

@@ -53,6 +53,12 @@ def main():
     p.add_argument("--reasoning", action="store_true",
                    help="Use grok-4.20-0309-reasoning "
                         "(default is non-reasoning).")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Number of parallel worker threads for API calls "
+                        "(default 1 = sequential). Pair with --rpm.")
+    p.add_argument("--rpm", type=int, default=None,
+                   help="Max requests per minute across all workers "
+                        "(None = no rate limit).")
     args = p.parse_args()
 
     load_env()
@@ -113,6 +119,8 @@ def main():
         image_detail="high",
         run_tag=f"grok_2d{args.style_2d}_3d{args.style_3d}",
         api_provider="xai",
+        workers=args.workers,
+        rpm=args.rpm,
     )
     print("\n=== Summary ===")
     print(json.dumps(summary["per_sample_avg"], indent=2))

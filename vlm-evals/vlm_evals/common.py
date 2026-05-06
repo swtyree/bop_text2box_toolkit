@@ -17,6 +17,7 @@ import os
 import random
 import re
 import tarfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -918,23 +919,26 @@ class Dataset:
     objects_info: pd.DataFrame
     images_tar_dir: Path
     _shard_cache: dict = field(default_factory=dict)
+    _shard_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def load_image(self, image_id: int) -> tuple[np.ndarray, dict]:
         """Return (RGB uint8 image, info dict)."""
         row = self.images_info[self.images_info["image_id"] == image_id].iloc[0]
         shard = row["shard"]
         if shard not in self._shard_cache:
-            # index tar -> { name: bytes }
-            tar_path = self.images_tar_dir / shard
-            members: dict[str, bytes] = {}
-            with tarfile.open(tar_path, "r") as tf:
-                for m in tf.getmembers():
-                    if not m.isfile():
-                        continue
-                    f = tf.extractfile(m)
-                    if f is not None:
-                        members[m.name] = f.read()
-            self._shard_cache[shard] = members
+            with self._shard_lock:
+                # Re-check inside the lock to avoid double-loading.
+                if shard not in self._shard_cache:
+                    tar_path = self.images_tar_dir / shard
+                    members: dict[str, bytes] = {}
+                    with tarfile.open(tar_path, "r") as tf:
+                        for m in tf.getmembers():
+                            if not m.isfile():
+                                continue
+                            f = tf.extractfile(m)
+                            if f is not None:
+                                members[m.name] = f.read()
+                    self._shard_cache[shard] = members
         members = self._shard_cache[shard]
         key = f"{int(image_id):08d}.jpg"
         if key not in members:
@@ -1839,12 +1843,13 @@ def load_symmetries(data_dir: Path) -> dict:
 
 
 class ResponseCache:
-    """Simple JSONL cache keyed by (query_id, track, prompt_style)."""
+    """Thread-safe JSONL cache keyed by (query_id, track, prompt_style)."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._data: dict[tuple[int, str, str], dict] = {}
+        self._lock = threading.Lock()
         if self.path.exists():
             with open(self.path) as f:
                 for line in f:
@@ -1856,10 +1861,12 @@ class ResponseCache:
                     self._data[key] = rec
 
     def get(self, query_id: int, track: str, prompt_style: str) -> dict | None:
-        return self._data.get((int(query_id), track, prompt_style))
+        with self._lock:
+            return self._data.get((int(query_id), track, prompt_style))
 
     def put(self, rec: dict) -> None:
-        key = (int(rec["query_id"]), rec["track"], rec["prompt_style"])
-        self._data[key] = rec
-        with open(self.path, "a") as f:
-            f.write(json.dumps(rec) + "\n")
+        with self._lock:
+            key = (int(rec["query_id"]), rec["track"], rec["prompt_style"])
+            self._data[key] = rec
+            with open(self.path, "a") as f:
+                f.write(json.dumps(rec) + "\n")

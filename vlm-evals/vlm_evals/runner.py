@@ -5,7 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import threading
+import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
@@ -39,6 +42,34 @@ from .prompts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _RateLimiter:
+    """Leaky-bucket rate limiter — spaces API requests evenly across workers.
+
+    With N workers and ``rpm`` requests-per-minute, each call to
+    :meth:`acquire` blocks until the global inter-request gap (60/rpm
+    seconds) has elapsed since the previous release.  This prevents the
+    burst at startup from exhausting the API quota.
+    """
+
+    def __init__(self, rpm: int) -> None:
+        if rpm <= 0:
+            raise ValueError(f"rpm must be > 0, got {rpm}")
+        self._interval = 60.0 / rpm
+        self._lock = threading.Lock()
+        self._next_allowed = time.monotonic()
+
+    def acquire(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            wait = self._next_allowed - now
+            if wait > 0:
+                time.sleep(wait)
+            # Advance the window from where it was (not from now), so a
+            # brief stall in one thread does not give the next thread a
+            # free pass.
+            self._next_allowed = max(self._next_allowed, time.monotonic()) + self._interval
 
 
 def _build_correction_2d(orig_user: str, bad_reply: str, conv_2d: str) -> str:
@@ -159,6 +190,360 @@ def save_prompts(out_dir: Path, style_2d: str, style_3d: str,
     )
 
 
+def _run_query(
+    *,
+    qid: int,
+    qr,
+    ds,
+    syms,
+    model_name: str,
+    model_family: str,
+    style_2d: str,
+    style_3d: str,
+    conv_2d: str,
+    conv_3d: str,
+    angle_unit_3d: str,
+    image_detail: str | None,
+    do_2d: bool,
+    do_3d: bool,
+    _request: Callable,
+    cache,
+    rate_limiter: _RateLimiter | None,
+    out_dir: Path,
+    debug_dir: Path,
+    write_lock: threading.Lock,
+) -> tuple[list[dict], list[dict], dict, list[dict]]:
+    """Run one query end-to-end.
+
+    Returns ``(preds_2d, preds_3d, row_metrics, errors)`` so the caller
+    can accumulate results without holding a lock during the API call.
+    The ``write_lock`` is used only for the ``per_query_records.jsonl``
+    append; ``ResponseCache`` has its own internal lock.
+    """
+    image_id = int(qr["image_id"])
+    query = _format_query_for_model(qr["query"], model_family)
+
+    preds_2d: list[dict] = []
+    preds_3d: list[dict] = []
+    errors: list[dict] = []
+
+    ctx_common: dict = {}
+
+    try:
+        img, info = ds.load_image(image_id)
+    except Exception as e:
+        logger.error("Failed to load image for qid=%d: %s", qid, e)
+        errors.append({"query_id": qid, "stage": "load_image", "error": str(e)})
+        return preds_2d, preds_3d, {"query_id": qid, "image_id": image_id,
+                                    "query": qr["query"], "n_gt": 0}, errors
+
+    K = info["intrinsics"]
+    W, H = info["width"], info["height"]
+
+    gt_rows = ds.gts_for_query(qid)
+    gt_boxes_2d = (
+        np.array(gt_rows["bbox_2d"].tolist(), dtype=np.float64)
+        if len(gt_rows) else np.zeros((0, 4))
+    )
+    gt_list_3d = [
+        {
+            "obj_id": int(r["obj_id"]),
+            "R": np.array(r["bbox_3d_R"]).reshape(3, 3),
+            "t": np.array(r["bbox_3d_t"]).reshape(3),
+            "size": np.array(r["bbox_3d_size"]).reshape(3),
+        }
+        for _, r in gt_rows.iterrows()
+    ]
+
+    row_metrics: dict = {
+        "query_id": qid, "image_id": image_id,
+        "bop_dataset": info.get("bop_dataset", ""),
+        "query": qr["query"], "n_gt": int(len(gt_rows)),
+    }
+
+    ctx_common = {
+        "image_id": image_id,
+        "bop_dataset": info.get("bop_dataset", ""),
+        "query": qr["query"],
+        "image_width": int(W),
+        "image_height": int(H),
+        "intrinsics": list(K),
+        "gt_boxes_2d": [list(b) for b in gt_boxes_2d.tolist()],
+        "gt_boxes_3d": [
+            {"R": list(np.asarray(g["R"]).reshape(-1).tolist()),
+             "t": list(np.asarray(g["t"]).reshape(-1).tolist()),
+             "size": list(np.asarray(g["size"]).reshape(-1).tolist())}
+            for g in gt_list_3d
+        ],
+    }
+
+    # -------------------- 2D --------------------
+    pred_boxes_2d = np.zeros((0, 4))
+    pred_2d_parsed: list[dict] = []
+    m2: dict = {}
+    if do_2d:
+        prompt2d = build_2d_prompt(style_2d, query, W, H, K, model_family)
+        cached = cache.get(qid, "2d", f"{style_2d}|{conv_2d}")
+        if cached is not None:
+            resp_text = cached["content"]
+        else:
+            if rate_limiter is not None:
+                rate_limiter.acquire()
+            try:
+                resp = _request(img, prompt2d["user"], model_name,
+                                system_prompt=prompt2d["system"],
+                                image_detail=image_detail)
+                resp_text = resp["content"]
+                cache.put({
+                    "query_id": qid, "track": "2d",
+                    "prompt_style": f"{style_2d}|{conv_2d}",
+                    "model": model_name,
+                    "system": prompt2d["system"], "user": prompt2d["user"],
+                    "content": resp["content"], "reasoning": resp["reasoning"],
+                    "elapsed": resp["elapsed"],
+                    **ctx_common,
+                })
+            except Exception as e:
+                logger.error("2D API call failed for qid=%d: %s", qid, e)
+                errors.append({"query_id": qid, "stage": "2d_api", "error": str(e)})
+                resp_text = ""
+
+        try:
+            pred_2d_parsed = parse_2d_response(resp_text, W, H, conv_2d)
+        except Exception as e:
+            logger.error("2D parse failed for qid=%d: %s", qid, e)
+            errors.append({"query_id": qid, "stage": "2d_parse",
+                           "error": str(e), "response": resp_text[:500]})
+            pred_2d_parsed = []
+
+        if not pred_2d_parsed:
+            retry_key = f"{style_2d}|{conv_2d}|retry"
+            cached_r = cache.get(qid, "2d", retry_key)
+            if cached_r is not None:
+                resp_text_r = cached_r["content"]
+            else:
+                correction = _build_correction_2d(prompt2d["user"], resp_text, conv_2d)
+                if rate_limiter is not None:
+                    rate_limiter.acquire()
+                try:
+                    resp_r = _request(img, correction, model_name,
+                                      system_prompt=prompt2d["system"],
+                                      image_detail=image_detail)
+                    resp_text_r = resp_r["content"]
+                    cache.put({
+                        "query_id": qid, "track": "2d",
+                        "prompt_style": retry_key,
+                        "model": model_name,
+                        "system": prompt2d["system"], "user": correction,
+                        "content": resp_r["content"],
+                        "reasoning": resp_r["reasoning"],
+                        "elapsed": resp_r["elapsed"],
+                        **ctx_common,
+                    })
+                except Exception as e:
+                    logger.error("2D retry API failed qid=%d: %s", qid, e)
+                    resp_text_r = ""
+            try:
+                pred_2d_parsed = parse_2d_response(resp_text_r, W, H, conv_2d)
+            except Exception:
+                pred_2d_parsed = []
+            if pred_2d_parsed:
+                logger.info("2D retry rescued qid=%d", qid)
+
+        for p in pred_2d_parsed:
+            preds_2d.append({
+                "query_id": qid,
+                "bbox_2d": list(p["bbox_2d"]),
+                "score": float(p.get("score", 1.0)),
+            })
+        if pred_2d_parsed:
+            pred_boxes_2d = np.array([p["bbox_2d"] for p in pred_2d_parsed],
+                                      dtype=np.float64)
+
+        scores_2d = (
+            np.array([float(p.get("score", 1.0)) for p in pred_2d_parsed],
+                     dtype=np.float64)
+            if pred_2d_parsed else np.empty(0, dtype=np.float64)
+        )
+        m2 = per_sample_2d_metrics(pred_boxes_2d, gt_boxes_2d, scores=scores_2d)
+        row_metrics.update({
+            "n_pred_2d": len(pred_2d_parsed),
+            "iou2d_mean": m2["iou_mean"],
+            "AP2D@50": m2["AP2D@50"],
+            "AP2D@75": m2["AP2D@75"],
+            "AR2D": m2["AR2D"],
+            "n_tp2d@50": m2["n_tp_at_50"],
+        })
+
+        metrics_2d_text = (
+            f"2D | n_gt={len(gt_boxes_2d)} n_pred={len(pred_2d_parsed)} | "
+            f"mean IoU={m2['iou_mean']:.3f}  "
+            f"AP@50={m2['AP2D@50']:.2f}  AP@75={m2['AP2D@75']:.2f}  "
+            f"AR={m2['AR2D']:.2f}"
+        )
+        save_debug_2d(img, gt_boxes_2d, pred_boxes_2d,
+                      query_text=prompt2d["user"],
+                      metrics_text=metrics_2d_text,
+                      out_path=debug_dir / f"q{qid:05d}_2d.jpg")
+
+    # -------------------- 3D --------------------
+    pred_3d_parsed: list[dict] = []
+    m3: dict = {}
+    if do_3d:
+        prompt3d = build_3d_prompt(style_3d, query, W, H, K, model_family)
+        cached = cache.get(qid, "3d", f"{style_3d}|{conv_3d}")
+        if cached is not None:
+            resp_text = cached["content"]
+        else:
+            if rate_limiter is not None:
+                rate_limiter.acquire()
+            try:
+                resp = _request(img, prompt3d["user"], model_name,
+                                system_prompt=prompt3d["system"],
+                                image_detail=image_detail)
+                resp_text = resp["content"]
+                cache.put({
+                    "query_id": qid, "track": "3d",
+                    "prompt_style": f"{style_3d}|{conv_3d}",
+                    "model": model_name,
+                    "system": prompt3d["system"], "user": prompt3d["user"],
+                    "content": resp["content"], "reasoning": resp["reasoning"],
+                    "elapsed": resp["elapsed"],
+                    **ctx_common,
+                })
+            except Exception as e:
+                logger.error("3D API call failed for qid=%d: %s", qid, e)
+                errors.append({"query_id": qid, "stage": "3d_api", "error": str(e)})
+                resp_text = ""
+
+        try:
+            pred_3d_parsed = parse_3d_response(resp_text, conv_3d,
+                                               angle_unit=angle_unit_3d,
+                                               width=W, height=H, intrinsics=K)
+        except Exception as e:
+            logger.error("3D parse failed for qid=%d: %s", qid, e)
+            errors.append({"query_id": qid, "stage": "3d_parse",
+                           "error": str(e), "response": resp_text[:500]})
+            pred_3d_parsed = []
+
+        if not pred_3d_parsed:
+            retry_key = f"{style_3d}|{conv_3d}|retry"
+            cached_r = cache.get(qid, "3d", retry_key)
+            if cached_r is not None:
+                resp_text_r = cached_r["content"]
+            else:
+                correction = _build_correction_3d(prompt3d["user"], resp_text, conv_3d)
+                if rate_limiter is not None:
+                    rate_limiter.acquire()
+                try:
+                    resp_r = _request(img, correction, model_name,
+                                      system_prompt=prompt3d["system"],
+                                      image_detail=image_detail,
+                                      max_tokens=32768)
+                    resp_text_r = resp_r["content"]
+                    cache.put({
+                        "query_id": qid, "track": "3d",
+                        "prompt_style": retry_key,
+                        "model": model_name,
+                        "system": prompt3d["system"], "user": correction,
+                        "content": resp_r["content"],
+                        "reasoning": resp_r["reasoning"],
+                        "elapsed": resp_r["elapsed"],
+                        **ctx_common,
+                    })
+                except Exception as e:
+                    logger.error("3D retry API failed qid=%d: %s", qid, e)
+                    resp_text_r = ""
+            try:
+                pred_3d_parsed = parse_3d_response(resp_text_r, conv_3d,
+                                                   angle_unit=angle_unit_3d,
+                                                   width=W, height=H,
+                                                   intrinsics=K)
+            except Exception:
+                pred_3d_parsed = []
+            if pred_3d_parsed:
+                logger.info("3D retry rescued qid=%d", qid)
+
+        for p in pred_3d_parsed:
+            preds_3d.append({
+                "query_id": qid,
+                "bbox_3d_R": list(p["R"]),
+                "bbox_3d_t": list(p["t"]),
+                "bbox_3d_size": list(p["size"]),
+                "score": float(p.get("score", 1.0)),
+            })
+
+        scores_3d = (
+            np.array([float(p.get("score", 1.0)) for p in pred_3d_parsed],
+                     dtype=np.float64)
+            if pred_3d_parsed else np.empty(0, dtype=np.float64)
+        )
+        m3 = per_sample_3d_metrics(pred_3d_parsed, gt_list_3d, syms, scores=scores_3d)
+        row_metrics.update({
+            "n_pred_3d": len(pred_3d_parsed),
+            "iou3d_mean": m3["iou3d_mean"],
+            "ACD3D_mm": m3["ACD3D"],
+            "AP3D@25": m3["AP3D@25"],
+            "AP3D@50": m3["AP3D@50"],
+            "AR3D": m3["AR3D"],
+            "n_tp3d@25": m3["n_tp_at_25"],
+        })
+
+        _acd_disp = m3["ACD3D"]
+        _acd_str = "inf" if not np.isfinite(_acd_disp) else f"{_acd_disp:.1f}mm"
+        metrics_3d_text = (
+            f"3D | n_gt={len(gt_list_3d)} n_pred={len(pred_3d_parsed)} | "
+            f"mean IoU={m3['iou3d_mean']:.3f}  "
+            f"AP@25={m3['AP3D@25']:.2f}  AP@50={m3['AP3D@50']:.2f}  "
+            f"AR={m3['AR3D']:.2f}  ACD={_acd_str}"
+        )
+        _save_fn = save_debug_sc if conv_3d == "cube_uv_dist_mm" else save_debug_3d
+        _save_fn(img, K, gt_list_3d, pred_3d_parsed,
+                 query_text=prompt3d["user"],
+                 metrics_text=metrics_3d_text,
+                 out_path=debug_dir / f"q{qid:05d}_3d.jpg")
+
+    # Per-query detailed record
+    per_query_record = {
+        **ctx_common,
+        "query_id": qid,
+        "model": model_name,
+        "style_2d": style_2d if do_2d else None,
+        "style_3d": style_3d if do_3d else None,
+        "conv_2d": conv_2d if do_2d else None,
+        "conv_3d": conv_3d if do_3d else None,
+        "pred_2d": (
+            [{"bbox_2d": list(p["bbox_2d"]),
+              "label": p.get("label", ""),
+              "score": float(p.get("score", 1.0))}
+             for p in pred_2d_parsed] if do_2d else None),
+        "pred_3d": (
+            [{"R": list(p["R"]), "t": list(p["t"]),
+              "size": list(p["size"]),
+              "label": p.get("label", ""),
+              "score": float(p.get("score", 1.0))}
+             for p in pred_3d_parsed] if do_3d else None),
+        "metrics_2d": (
+            {"iou_mean": m2["iou_mean"],
+             "AP2D@50": m2["AP2D@50"],
+             "AP2D@75": m2["AP2D@75"],
+             "AR2D": m2["AR2D"],
+             "n_tp_at_50": m2["n_tp_at_50"]} if do_2d else None),
+        "metrics_3d": (
+            {"iou3d_mean": m3["iou3d_mean"],
+             "ACD3D_mm": m3["ACD3D"],
+             "AP3D@25": m3["AP3D@25"],
+             "AP3D@50": m3["AP3D@50"],
+             "AR3D": m3["AR3D"],
+             "n_tp_at_25": m3["n_tp_at_25"]} if do_3d else None),
+    }
+    with write_lock:
+        with open(out_dir / "per_query_records.jsonl", "a") as f:
+            f.write(json.dumps(per_query_record) + "\n")
+
+    return preds_2d, preds_3d, row_metrics, errors
+
+
 def run_model(
     model_name: str,
     model_family: str,
@@ -177,6 +562,8 @@ def run_model(
     run_tag: str | None = None,
     query_ids: list[int] | None = None,
     api_provider: str = "nvidia",
+    workers: int = 1,
+    rpm: int | None = None,
 ) -> dict:
     """Run model on dataset. Writes preds, debug samples, eval results.
 
@@ -184,8 +571,14 @@ def run_model(
     conv_2d / conv_3d: parser conventions (see prompts.py).
     image_detail: send as image_url.detail (e.g., "high") for Gemini / Grok.
     run_tag: identifies this run (used in cache key + output subfolder name).
-    api_provider: "nvidia" (default, uses request_nvidia) or "xai" (xAI API
-        direct, for Grok).
+    api_provider: "nvidia" (default) | "xai" | "nvidia_gpt55" | "gemma_local"
+        | "gemini_sdk" | "kimi".
+    workers: number of parallel threads for API calls (default 1 = sequential).
+        For API-backed models on the NVIDIA gateway, 4–8 workers is a good
+        starting point; pair with ``rpm`` to stay within the rate limit.
+    rpm: maximum requests per minute across all workers (None = unlimited).
+        Each API call (2D, 3D, and any parse-failure retries) counts as one
+        request.  Recommended: set to ~80% of your actual API quota.
     """
     if api_provider == "xai":
         _request = request_xai
@@ -240,335 +633,56 @@ def run_model(
         per_query_path.unlink()
 
     n = len(query_rows)
-    for i, (_, qr) in enumerate(query_rows.iterrows()):
-        qid = int(qr["query_id"])
-        image_id = int(qr["image_id"])
-        query = _format_query_for_model(qr["query"], model_family)
+    rate_limiter = _RateLimiter(rpm) if (rpm is not None and rpm > 0) else None
+    write_lock = threading.Lock()
 
-        try:
-            img, info = ds.load_image(image_id)
-        except Exception as e:
-            logger.error("Failed to load image for qid=%d: %s", qid, e)
-            error_log.append({"query_id": qid, "stage": "load_image", "error": str(e)})
-            continue
+    # Shared kwargs forwarded to every _run_query call.
+    _query_kwargs = dict(
+        ds=ds, syms=syms, model_name=model_name, model_family=model_family,
+        style_2d=style_2d, style_3d=style_3d, conv_2d=conv_2d, conv_3d=conv_3d,
+        angle_unit_3d=angle_unit_3d, image_detail=image_detail,
+        do_2d=do_2d, do_3d=do_3d, _request=_request, cache=cache,
+        rate_limiter=rate_limiter, out_dir=out_dir, debug_dir=debug_dir,
+        write_lock=write_lock,
+    )
 
-        K = info["intrinsics"]
-        W, H = info["width"], info["height"]
-
-        gt_rows = ds.gts_for_query(qid)
-        gt_boxes_2d = np.array(gt_rows["bbox_2d"].tolist(), dtype=np.float64) if len(gt_rows) else np.zeros((0, 4))
-        gt_list_3d = [
-            {
-                "obj_id": int(r["obj_id"]),
-                "R": np.array(r["bbox_3d_R"]).reshape(3, 3),
-                "t": np.array(r["bbox_3d_t"]).reshape(3),
-                "size": np.array(r["bbox_3d_size"]).reshape(3),
-            }
-            for _, r in gt_rows.iterrows()
-        ]
-
-        row_metrics = {"query_id": qid, "image_id": image_id,
-                       "bop_dataset": info.get("bop_dataset", ""),
-                       "query": qr["query"], "n_gt": int(len(gt_rows))}
-
-        # Context that will be attached to cache entries so responses.jsonl
-        # alone is enough to re-render debug visualizations later.
-        ctx_common = {
-            "image_id": image_id,
-            "bop_dataset": info.get("bop_dataset", ""),
-            "query": qr["query"],
-            "image_width": int(W),
-            "image_height": int(H),
-            "intrinsics": list(K),
-            "gt_boxes_2d": [list(b) for b in gt_boxes_2d.tolist()],
-            "gt_boxes_3d": [
-                {"R": list(np.asarray(g["R"]).reshape(-1).tolist()),
-                 "t": list(np.asarray(g["t"]).reshape(-1).tolist()),
-                 "size": list(np.asarray(g["size"]).reshape(-1).tolist())}
-                for g in gt_list_3d
-            ],
-        }
-
-        # -------------------- 2D --------------------
-        pred_boxes_2d = np.zeros((0, 4))
-        pred_2d_parsed: list[dict] = []
-        if do_2d:
-            # Build the prompt up-front so we can (a) use it on cache-miss,
-            # (b) show the exact user-prompt text as the debug caption.
-            prompt2d = build_2d_prompt(style_2d, query, W, H, K, model_family)
-            cache_key_2d = ("2d", f"{style_2d}|{conv_2d}")
-            cached = cache.get(qid, "2d", f"{style_2d}|{conv_2d}")
-            if cached is not None:
-                resp_text = cached["content"]
-            else:
-                try:
-                    resp = _request(
-                        img, prompt2d["user"], model_name,
-                        system_prompt=prompt2d["system"],
-                        image_detail=image_detail,
-                    )
-                    resp_text = resp["content"]
-                    cache.put({
-                        "query_id": qid, "track": "2d",
-                        "prompt_style": f"{style_2d}|{conv_2d}",
-                        "model": model_name,
-                        "system": prompt2d["system"], "user": prompt2d["user"],
-                        "content": resp["content"], "reasoning": resp["reasoning"],
-                        "elapsed": resp["elapsed"],
-                        **ctx_common,
-                    })
-                except Exception as e:
-                    logger.error("2D API call failed for qid=%d: %s", qid, e)
-                    error_log.append({"query_id": qid, "stage": "2d_api",
-                                      "error": str(e)})
-                    resp_text = ""
-
-            try:
-                pred_2d_parsed = parse_2d_response(resp_text, W, H, conv_2d)
-            except Exception as e:
-                logger.error("2D parse failed for qid=%d: %s", qid, e)
-                error_log.append({"query_id": qid, "stage": "2d_parse",
-                                  "error": str(e), "response": resp_text[:500]})
-                pred_2d_parsed = []
-
-            # --- Parse-failure retry (one corrective shot, then cache) ---
-            if not pred_2d_parsed:
-                retry_key = f"{style_2d}|{conv_2d}|retry"
-                cached_r = cache.get(qid, "2d", retry_key)
-                if cached_r is not None:
-                    resp_text_r = cached_r["content"]
-                else:
-                    correction = _build_correction_2d(prompt2d["user"],
-                                                      resp_text, conv_2d)
-                    try:
-                        resp_r = _request(
-                            img, correction, model_name,
-                            system_prompt=prompt2d["system"],
-                            image_detail=image_detail,
-                        )
-                        resp_text_r = resp_r["content"]
-                        cache.put({
-                            "query_id": qid, "track": "2d",
-                            "prompt_style": retry_key,
-                            "model": model_name,
-                            "system": prompt2d["system"], "user": correction,
-                            "content": resp_r["content"],
-                            "reasoning": resp_r["reasoning"],
-                            "elapsed": resp_r["elapsed"],
-                            **ctx_common,
-                        })
-                    except Exception as e:
-                        logger.error("2D retry API failed qid=%d: %s", qid, e)
-                        resp_text_r = ""
-                try:
-                    pred_2d_parsed = parse_2d_response(resp_text_r, W, H,
-                                                      conv_2d)
-                except Exception:
-                    pred_2d_parsed = []
-                if pred_2d_parsed:
-                    logger.info("2D retry rescued qid=%d", qid)
-
-            for p in pred_2d_parsed:
-                preds_2d_rows.append({
-                    "query_id": qid,
-                    "bbox_2d": list(p["bbox_2d"]),
-                    "score": float(p.get("score", 1.0)),
-                })
-            if pred_2d_parsed:
-                pred_boxes_2d = np.array([p["bbox_2d"] for p in pred_2d_parsed],
-                                         dtype=np.float64)
-
-            scores_2d = np.array(
-                [float(p.get("score", 1.0)) for p in pred_2d_parsed],
-                dtype=np.float64,
-            ) if pred_2d_parsed else np.empty(0, dtype=np.float64)
-            m2 = per_sample_2d_metrics(pred_boxes_2d, gt_boxes_2d,
-                                       scores=scores_2d)
-            row_metrics.update({
-                "n_pred_2d": len(pred_2d_parsed),
-                "iou2d_mean": m2["iou_mean"],
-                "AP2D@50": m2["AP2D@50"],
-                "AP2D@75": m2["AP2D@75"],
-                "AR2D": m2["AR2D"],
-                "n_tp2d@50": m2["n_tp_at_50"],
-            })
-
-            metrics_2d_text = (
-                f"2D | n_gt={len(gt_boxes_2d)} n_pred={len(pred_2d_parsed)} | "
-                f"mean IoU={m2['iou_mean']:.3f}  "
-                f"AP@50={m2['AP2D@50']:.2f}  AP@75={m2['AP2D@75']:.2f}  "
-                f"AR={m2['AR2D']:.2f}"
-            )
-            save_debug_2d(img, gt_boxes_2d, pred_boxes_2d,
-                          query_text=prompt2d["user"],
-                          metrics_text=metrics_2d_text,
-                          out_path=debug_dir / f"q{qid:05d}_2d.jpg")
-
-        # -------------------- 3D --------------------
-        pred_3d_parsed: list[dict] = []
-        if do_3d:
-            prompt3d = build_3d_prompt(style_3d, query, W, H, K, model_family)
-            cached = cache.get(qid, "3d", f"{style_3d}|{conv_3d}")
-            if cached is not None:
-                resp_text = cached["content"]
-            else:
-                try:
-                    resp = _request(
-                        img, prompt3d["user"], model_name,
-                        system_prompt=prompt3d["system"],
-                        image_detail=image_detail,
-                    )
-                    resp_text = resp["content"]
-                    cache.put({
-                        "query_id": qid, "track": "3d",
-                        "prompt_style": f"{style_3d}|{conv_3d}",
-                        "model": model_name,
-                        "system": prompt3d["system"], "user": prompt3d["user"],
-                        "content": resp["content"], "reasoning": resp["reasoning"],
-                        "elapsed": resp["elapsed"],
-                        **ctx_common,
-                    })
-                except Exception as e:
-                    logger.error("3D API call failed for qid=%d: %s", qid, e)
-                    error_log.append({"query_id": qid, "stage": "3d_api",
-                                      "error": str(e)})
-                    resp_text = ""
-
-            try:
-                pred_3d_parsed = parse_3d_response(resp_text, conv_3d,
-                                                   angle_unit=angle_unit_3d,
-                                                   width=W, height=H,
-                                                   intrinsics=K)
-            except Exception as e:
-                logger.error("3D parse failed for qid=%d: %s", qid, e)
-                error_log.append({"query_id": qid, "stage": "3d_parse",
-                                  "error": str(e), "response": resp_text[:500]})
-                pred_3d_parsed = []
-
-            # --- Parse-failure retry (one corrective shot, then cache) ---
-            if not pred_3d_parsed:
-                retry_key = f"{style_3d}|{conv_3d}|retry"
-                cached_r = cache.get(qid, "3d", retry_key)
-                if cached_r is not None:
-                    resp_text_r = cached_r["content"]
-                else:
-                    correction = _build_correction_3d(prompt3d["user"],
-                                                      resp_text, conv_3d)
-                    try:
-                        resp_r = _request(
-                            img, correction, model_name,
-                            system_prompt=prompt3d["system"],
-                            image_detail=image_detail,
-                            max_tokens=32768,  # avoid truncation on retry
-                        )
-                        resp_text_r = resp_r["content"]
-                        cache.put({
-                            "query_id": qid, "track": "3d",
-                            "prompt_style": retry_key,
-                            "model": model_name,
-                            "system": prompt3d["system"], "user": correction,
-                            "content": resp_r["content"],
-                            "reasoning": resp_r["reasoning"],
-                            "elapsed": resp_r["elapsed"],
-                            **ctx_common,
-                        })
-                    except Exception as e:
-                        logger.error("3D retry API failed qid=%d: %s", qid, e)
-                        resp_text_r = ""
-                try:
-                    pred_3d_parsed = parse_3d_response(resp_text_r, conv_3d,
-                                                       angle_unit=angle_unit_3d,
-                                                       width=W, height=H,
-                                                       intrinsics=K)
-                except Exception:
-                    pred_3d_parsed = []
-                if pred_3d_parsed:
-                    logger.info("3D retry rescued qid=%d", qid)
-
-            for p in pred_3d_parsed:
-                preds_3d_rows.append({
-                    "query_id": qid,
-                    "bbox_3d_R": list(p["R"]),
-                    "bbox_3d_t": list(p["t"]),
-                    "bbox_3d_size": list(p["size"]),
-                    "score": float(p.get("score", 1.0)),
-                })
-
-            scores_3d = np.array(
-                [float(p.get("score", 1.0)) for p in pred_3d_parsed],
-                dtype=np.float64,
-            ) if pred_3d_parsed else np.empty(0, dtype=np.float64)
-            m3 = per_sample_3d_metrics(pred_3d_parsed, gt_list_3d, syms,
-                                       scores=scores_3d)
-            row_metrics.update({
-                "n_pred_3d": len(pred_3d_parsed),
-                "iou3d_mean": m3["iou3d_mean"],
-                "ACD3D_mm": m3["ACD3D"],
-                "AP3D@25": m3["AP3D@25"],
-                "AP3D@50": m3["AP3D@50"],
-                "AR3D": m3["AR3D"],
-                "n_tp3d@25": m3["n_tp_at_25"],
-            })
-
-            _acd_disp = m3["ACD3D"]
-            _acd_str = "inf" if not np.isfinite(_acd_disp) else f"{_acd_disp:.1f}mm"
-            metrics_3d_text = (
-                f"3D | n_gt={len(gt_list_3d)} n_pred={len(pred_3d_parsed)} | "
-                f"mean IoU={m3['iou3d_mean']:.3f}  "
-                f"AP@25={m3['AP3D@25']:.2f}  AP@50={m3['AP3D@50']:.2f}  "
-                f"AR={m3['AR3D']:.2f}  ACD={_acd_str}"
-            )
-            _save_fn = save_debug_sc if conv_3d == "cube_uv_dist_mm" else save_debug_3d
-            _save_fn(img, K, gt_list_3d, pred_3d_parsed,
-                     query_text=prompt3d["user"],
-                     metrics_text=metrics_3d_text,
-                     out_path=debug_dir / f"q{qid:05d}_3d.jpg")
-
-        # Per-query detailed record for later compilations
-        per_query_record = {
-            **ctx_common,
-            "query_id": qid,
-            "model": model_name,
-            "style_2d": style_2d if do_2d else None,
-            "style_3d": style_3d if do_3d else None,
-            "conv_2d": conv_2d if do_2d else None,
-            "conv_3d": conv_3d if do_3d else None,
-            "pred_2d": (
-                [{"bbox_2d": list(p["bbox_2d"]),
-                  "label": p.get("label", ""),
-                  "score": float(p.get("score", 1.0))}
-                 for p in pred_2d_parsed] if do_2d else None),
-            "pred_3d": (
-                [{"R": list(p["R"]), "t": list(p["t"]),
-                  "size": list(p["size"]),
-                  "label": p.get("label", ""),
-                  "score": float(p.get("score", 1.0))}
-                 for p in pred_3d_parsed] if do_3d else None),
-            "metrics_2d": (
-                {"iou_mean": m2["iou_mean"],
-                 "AP2D@50": m2["AP2D@50"],
-                 "AP2D@75": m2["AP2D@75"],
-                 "AR2D": m2["AR2D"],
-                 "n_tp_at_50": m2["n_tp_at_50"]} if do_2d else None),
-            "metrics_3d": (
-                {"iou3d_mean": m3["iou3d_mean"],
-                 "ACD3D_mm": m3["ACD3D"],
-                 "AP3D@25": m3["AP3D@25"],
-                 "AP3D@50": m3["AP3D@50"],
-                 "AR3D": m3["AR3D"],
-                 "n_tp_at_25": m3["n_tp_at_25"]} if do_3d else None),
-        }
-        # Append to a per-run compilation file -- one JSON object per line.
-        with open(out_dir / "per_query_records.jsonl", "a") as f:
-            f.write(json.dumps(per_query_record) + "\n")
-
-        per_sample_rows.append(row_metrics)
+    def _accumulate(i: int, qid: int, p2d, p3d, row_m, errs) -> None:
+        preds_2d_rows.extend(p2d)
+        preds_3d_rows.extend(p3d)
+        per_sample_rows.append(row_m)
+        error_log.extend(errs)
         logger.info("[%d/%d] qid=%d done. 2d=%s 3d=%s",
-                    i + 1, n, qid,
-                    f"iou={row_metrics.get('iou2d_mean', float('nan')):.3f}"
+                    i, n, qid,
+                    f"iou={row_m.get('iou2d_mean', float('nan')):.3f}"
                     if do_2d else "-",
-                    f"iou={row_metrics.get('iou3d_mean', float('nan')):.3f}"
+                    f"iou={row_m.get('iou3d_mean', float('nan')):.3f}"
                     if do_3d else "-")
+
+    if workers <= 1:
+        for i, (_, qr) in enumerate(query_rows.iterrows(), start=1):
+            qid = int(qr["query_id"])
+            p2d, p3d, row_m, errs = _run_query(qid=qid, qr=qr, **_query_kwargs)
+            _accumulate(i, qid, p2d, p3d, row_m, errs)
+    else:
+        logger.info("Parallel mode: %d workers, rpm=%s", workers, rpm)
+        futures: dict = {}
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for _, qr in query_rows.iterrows():
+                qid = int(qr["query_id"])
+                fut = executor.submit(_run_query, qid=qid, qr=qr, **_query_kwargs)
+                futures[fut] = qid
+            done_count = 0
+            for fut in as_completed(futures):
+                qid = futures[fut]
+                done_count += 1
+                try:
+                    p2d, p3d, row_m, errs = fut.result()
+                except Exception as exc:
+                    logger.error("qid=%d raised unhandled exception: %s", qid, exc)
+                    error_log.append({"query_id": qid, "stage": "worker",
+                                      "error": str(exc)})
+                    continue
+                _accumulate(done_count, qid, p2d, p3d, row_m, errs)
 
     # Save preds parquet (always write, even if empty, to keep eval paths consistent)
     preds_2d_path = out_dir / "preds_2d.parquet"

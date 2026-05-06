@@ -61,7 +61,7 @@ def main():
                    choices=["A", "B", "C", "M", "SC"],
                    help="B = CoT with depth/size/orientation steps "
                         "(default; best on 10-query sweep: iou3d=0.067, "
-                        "ACD=364mm, 100% parse). "
+                        "ACD=364mm, 100%% parse). "
                         "C = detailed spec. M = mm_direct. "
                         "SC = simplified cube: center_2d + size_mm + distance_mm.")
     p.add_argument("--out-dir", type=Path, default=None)
@@ -70,6 +70,12 @@ def main():
                    help="comma-separated query_ids to run")
     p.add_argument("--no-2d", action="store_true")
     p.add_argument("--no-3d", action="store_true")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Number of parallel worker threads for API calls "
+                        "(default 1 = sequential). Pair with --rpm.")
+    p.add_argument("--rpm", type=int, default=None,
+                   help="Max requests per minute across all workers "
+                        "(None = no rate limit).")
     args = p.parse_args()
 
     load_env()
@@ -105,6 +111,8 @@ def main():
         conv_3d=conv_3d,
         image_detail=None,
         run_tag=f"claude_{model_tag}_2d{args.style_2d}_3d{args.style_3d}",
+        workers=args.workers,
+        rpm=args.rpm,
     )
     print("\n=== Summary ===")
     print(json.dumps(summary["per_sample_avg"], indent=2))

@@ -69,6 +69,12 @@ def main():
         help="Explicit model id (overrides --model-key). Use for arbitrary "
              "Qwen variants exposed on the gateway.",
     )
+    p.add_argument("--workers", type=int, default=1,
+                   help="Number of parallel worker threads for API calls "
+                        "(default 1 = sequential). Pair with --rpm.")
+    p.add_argument("--rpm", type=int, default=None,
+                   help="Max requests per minute across all workers "
+                        "(None = no rate limit).")
     args = p.parse_args()
 
     load_env()
@@ -107,6 +113,8 @@ def main():
                  else "mm_rpy"),
         image_detail=None,
         run_tag=f"qwen_2d{args.style_2d}_3d{args.style_3d}",
+        workers=args.workers,
+        rpm=args.rpm,
     )
     print("\n=== Summary ===")
     print(json.dumps(summary["per_sample_avg"], indent=2))
