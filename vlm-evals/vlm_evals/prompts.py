@@ -483,6 +483,8 @@ def build_3d_prompt(
                                                  intrinsics)
     if style == "K3" or style == "kimi_terse":
         return _style_K3_3d_kimi_terse(query, width, height, intrinsics)
+    if style == "SC" or style == "simple_cube":
+        return _style_SC_3d_simple_cube(query, width, height, intrinsics)
     # ---- 3D ablation styles (ablation_3d_v1, 2026-05-01) -----------------
     # Precise, fully-specified orientation conventions from
     # `2026-05-01-bop-refer-3d-prompt.md`. See docs/ablation_3d_plan.md.
@@ -1035,6 +1037,64 @@ def _style_K3_3d_kimi_terse(query: str, w: int, h: int,
         '[{"label":"red mug","box_3d":[0.08,-0.04,0.70,0.09,0.09,0.11,0,0,15]}]\n\n'
         "Return JSON only. No explanation. "
         f"Start the final JSON on a line beginning with '{FINAL_ANSWER_TAG}'."
+    )
+    return {"system": sys, "user": user}
+
+
+# ---- Style SC: simplified 3D bounding CUBE (model-agnostic) ----
+#
+# A drastically simplified 3D parameterization: the model returns only
+# (a) the 2D image projection of the cube's 3D center on a 0..1000
+# (xy) grid, (b) the cube's side length in mm (a single scalar -- the
+# cube has equal extent on all three local axes), and (c) the L2
+# euclidean distance in mm from the camera optical center to the
+# cube's 3D center. Orientation is implicitly identity.
+#
+# Recovery to the canonical (R, t_mm, size_mm) form happens inside
+# parse_3d_response under convention="cube_uv_dist_mm": the parser
+# denormalizes the pixel center using image W/H, builds the camera-
+# frame ray with the intrinsics, then scales it to the requested L2
+# distance. R is the 3x3 identity. size_mm is [s, s, s].
+
+
+def _style_SC_3d_simple_cube(query: str, w: int, h: int,
+                             K: list[float]) -> Dict[str, str]:
+    sys = (
+        "You are a 3D spatial grounding assistant. You output a simplified "
+        "3D bounding CUBE for each referenced object using a 2D image-center "
+        "projection plus two scalar metric values."
+    )
+    user = (
+        f"Image size: {w}x{h} pixels. "
+        f"Camera intrinsics [fx, fy, cx, cy] = {_fmt_K(K)} "
+        "(pinhole, OpenCV convention: X right, Y down, Z forward).\n"
+        f"Referring expression: \"{query}\".\n\n"
+        "Task: for every distinct object instance that matches the "
+        "referring expression, return a simplified AMODAL 3D bounding "
+        "CUBE (a single cube -- equal side length on all three local "
+        "axes). The cube is parameterized by exactly three quantities:\n"
+        "  1. center_2d = [x, y]: the 2D image projection of the cube's "
+        "3D center, on a fixed 0..1000 grid. Origin top-left, X "
+        "horizontal increasing right, Y vertical increasing down. So a "
+        "center at the image middle is roughly [500, 500].\n"
+        "  2. size_mm: a single number -- the cube's side length in "
+        "MILLIMETERS.\n"
+        "  3. distance_mm: a single number -- the EUCLIDEAN distance in "
+        "MILLIMETERS from the camera optical center (0, 0, 0) to the "
+        "cube's 3D center (NOT just depth/z; this is the straight-line "
+        "range).\n\n"
+        "Output format: a JSON list. One entry per matching instance:\n"
+        '  {"label": "<short name>", "center_2d": [x, y], '
+        '"size_mm": <number>, "distance_mm": <number>}\n\n'
+        "Priors (use as a sanity check, not as defaults):\n"
+        "  - Hand-held indoor objects are typically 50-300 mm on a side.\n"
+        "  - Tabletop scenes typically have distance_mm in 500-2000 mm.\n\n"
+        "BENCHMARK RULES: commit to numeric best-guess estimates. Do NOT "
+        "refuse or explain why monocular 3D is ill-posed. Only return [] "
+        "if the object is genuinely NOT visible.\n\n"
+        f"Put the final JSON list on a line starting with "
+        f"'{FINAL_ANSWER_TAG}'. Brief reasoning before that line is "
+        "allowed."
     )
     return {"system": sys, "user": user}
 
@@ -1600,6 +1660,9 @@ def parse_3d_response(
     text: str,
     convention: str = "mm_rpy",
     angle_unit: str = "auto",
+    width: int | None = None,
+    height: int | None = None,
+    intrinsics: list[float] | None = None,
 ) -> list[dict]:
     """Parse a model response into a list of 3D predictions.
 
@@ -1611,11 +1674,23 @@ def parse_3d_response(
                            (Ablation style RM / RME.)
       'm_R_flat15'      -> box_3d = [c3, s3, R9 row-major] (15 floats, meters).
                            (Ablation style RF / RFE.)
+      'cube_uv_dist_mm' -> {center_2d:[x,y] on 0..1000 (xy order),
+                            size_mm: scalar, distance_mm: scalar}.
+                           Cube (size repeated x3), identity rotation,
+                           t_mm recovered by deprojecting the pixel
+                           center under the L2 distance. Requires
+                           ``width``, ``height``, and ``intrinsics``.
+                           (Style SC / simple_cube.)
 
     angle_unit (for gemini_box3d only):
       'auto' -> if max(|rpy|) < 6.3 assume radians, else degrees (default).
       'deg'  -> always interpret rpy as degrees.
       'rad'  -> always interpret rpy as radians.
+
+    width / height / intrinsics:
+      Only used by ``cube_uv_dist_mm`` (which needs them to deproject
+      the 2D center and L2 distance into a camera-frame translation).
+      Other conventions ignore these.
 
     Returns list of dicts with keys:
       {'label', 'R' (3x3 list), 't' (3 list mm), 'size' (3 list mm), 'score'}
@@ -1711,6 +1786,52 @@ def parse_3d_response(
             t_mm = [v * scale for v in c]
             size_mm = [v * scale for v in s]
 
+        elif convention == "cube_uv_dist_mm":
+            # Style SC: model emits {center_2d:[x,y] on 0..1000 xy,
+            # size_mm: scalar, distance_mm: scalar}. We deproject the
+            # pixel center under the L2 distance to recover the
+            # camera-frame translation; rotation is identity; size is
+            # the scalar repeated three times.
+            if width is None or height is None or intrinsics is None:
+                # Cannot deproject without image dims + intrinsics.
+                continue
+            c2 = (entry.get("center_2d") or entry.get("center")
+                  or entry.get("uv") or entry.get("center_uv"))
+            s_raw = entry.get("size_mm", entry.get("size"))
+            d_raw = (entry.get("distance_mm") or entry.get("distance")
+                     or entry.get("dist_mm") or entry.get("range_mm"))
+            if c2 is None or s_raw is None or d_raw is None:
+                continue
+            if not isinstance(c2, (list, tuple)) or len(c2) < 2:
+                continue
+            # Be lenient: if the model emitted size_mm as a list (e.g.
+            # [s, s, s] or [s]), reduce to a single scalar.
+            if isinstance(s_raw, (list, tuple)):
+                if len(s_raw) == 0:
+                    continue
+                s_raw = s_raw[0]
+            try:
+                x_norm = float(c2[0])
+                y_norm = float(c2[1])
+                s_val = abs(float(s_raw))
+                d_val = abs(float(d_raw))
+            except Exception:
+                continue
+            if s_val <= 0 or d_val <= 0:
+                continue
+            fx, fy, cx, cy = [float(v) for v in list(intrinsics)[:4]]
+            u = x_norm / 1000.0 * float(width)
+            v_pix = y_norm / 1000.0 * float(height)
+            dxr = (u - cx) / fx
+            dyr = (v_pix - cy) / fy
+            mag = float(np.sqrt(dxr * dxr + dyr * dyr + 1.0))
+            tz = d_val / mag
+            tx = dxr * tz
+            ty = dyr * tz
+            t_mm = [tx, ty, tz]
+            size_mm = [s_val, s_val, s_val]
+            R_mat = np.eye(3)
+
         # Accept box_3d (Gemini-native) or bbox_3d (what Qwen frequently
         # emits). Gemini 3.1 Pro sometimes emits a 9-element array under
         # 'box_2d' key -- detect by length and promote to 3D.
@@ -1718,7 +1839,7 @@ def parse_3d_response(
         # caller picked one of the ablation-v1 conventions; those have
         # already set t_mm / size_mm / R_mat above.)
         b3d_key = None
-        if convention in ("m_R_nested", "m_R_flat15"):
+        if convention in ("m_R_nested", "m_R_flat15", "cube_uv_dist_mm"):
             pass
         else:
             for _k in ("box_3d", "bbox_3d"):
@@ -1743,9 +1864,10 @@ def parse_3d_response(
                         break
 
         # Skip the legacy Gemini-box3d / mm_rpy branch if the caller
-        # is on one of the ablation-v1 conventions -- those have
-        # already populated t_mm / size_mm / R_mat above.
-        if convention in ("m_R_nested", "m_R_flat15"):
+        # is on one of the ablation-v1 conventions or the simple-cube
+        # convention -- those have already populated t_mm / size_mm /
+        # R_mat above.
+        if convention in ("m_R_nested", "m_R_flat15", "cube_uv_dist_mm"):
             pass
         elif convention == "gemini_box3d" or b3d_key is not None:
             b = entry.get(b3d_key) if b3d_key else entry.get("box_3d")

@@ -98,6 +98,15 @@ def _build_correction_3d(orig_user: str, bad_reply: str, conv_3d: str) -> str:
             "numbers: width,height,depth in mm), and 'rpy_deg' (list of 3 "
             "numbers: roll,pitch,yaw in degrees)."
         )
+    elif conv_3d == "cube_uv_dist_mm":
+        fmt_hint = (
+            "Each entry MUST have keys 'label' (string), 'center_2d' "
+            "(list of 2 numbers [x, y] on a fixed 0..1000 grid, x first, "
+            "origin top-left), 'size_mm' (single positive number -- the "
+            "cube's side length in millimeters), and 'distance_mm' "
+            "(single positive number -- the EUCLIDEAN distance in "
+            "millimeters from the camera origin to the cube center)."
+        )
     else:
         fmt_hint = "Each entry must contain the required 3D box fields."
     return (
@@ -426,7 +435,9 @@ def run_model(
 
             try:
                 pred_3d_parsed = parse_3d_response(resp_text, conv_3d,
-                                                   angle_unit=angle_unit_3d)
+                                                   angle_unit=angle_unit_3d,
+                                                   width=W, height=H,
+                                                   intrinsics=K)
             except Exception as e:
                 logger.error("3D parse failed for qid=%d: %s", qid, e)
                 error_log.append({"query_id": qid, "stage": "3d_parse",
@@ -465,7 +476,9 @@ def run_model(
                         resp_text_r = ""
                 try:
                     pred_3d_parsed = parse_3d_response(resp_text_r, conv_3d,
-                                                       angle_unit=angle_unit_3d)
+                                                       angle_unit=angle_unit_3d,
+                                                       width=W, height=H,
+                                                       intrinsics=K)
                 except Exception:
                     pred_3d_parsed = []
                 if pred_3d_parsed:
