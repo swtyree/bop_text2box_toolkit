@@ -67,9 +67,10 @@ def main() -> None:
     )
     p.add_argument(
         "--style-3d", default="EI",
-        choices=["A", "B", "C", "D", "E", "EI", "M", "MG"],
+        choices=["A", "B", "C", "D", "E", "EI", "M", "MG", "SC"],
         help="3D prompt style. Default 'EI' (box_3d meters + intrinsics), "
-             "same as Gemini.",
+             "same as Gemini. "
+             "SC = simplified cube: center_2d + size_mm + distance_mm.",
     )
     p.add_argument(
         "--thinking-budget", type=int, default=0,
@@ -102,9 +103,9 @@ def main() -> None:
     )
 
     # Robotics-ER's 2D native format matches vanilla Gemini (yx_1000);
-    # 3D is the same box_3d recipe.
+    # 3D convention depends on style.
     conv_2d = "yx_1000"
-    conv_3d = "gemini_box3d"
+    conv_3d = "cube_uv_dist_mm" if args.style_3d == "SC" else "gemini_box3d"
 
     summary = run_model(
         model_name=model_name,

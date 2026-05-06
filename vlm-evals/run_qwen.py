@@ -43,11 +43,12 @@ def main():
                    help="Q = Qwen-native instruct grounding format (default, "
                         "outputs 0-1000 xy)")
     p.add_argument("--style-3d", default="QNI",
-                   choices=["A", "B", "C", "Q", "QNI", "M"],
+                   choices=["A", "B", "C", "Q", "QNI", "M", "SC"],
                    help="QNI = Qwen-native concise, no intrinsics (default). "
                         "Q = Qwen-native concise + intrinsics. "
                         "B = CoT with depth/size/orientation steps (mm_rpy). "
-                        "M = direct mm / rpy degrees (mm_rpy).")
+                        "M = direct mm / rpy degrees (mm_rpy). "
+                        "SC = simplified cube: center_2d + size_mm + distance_mm.")
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--query-ids", type=str, default=None,
@@ -100,8 +101,10 @@ def main():
         # Qwen's native grounding format is X,Y in 0-1000 space (style Q),
         # which also matches what Qwen emits even when asked for pixels (style A).
         conv_2d="xy_1000" if args.style_2d in {"Q", "A"} else "xy_pixels",
-        # 3D: Q/QNI use box_3d (meters); M uses mm/rpy.
-        conv_3d="gemini_box3d" if args.style_3d in {"Q", "QNI"} else "mm_rpy",
+        # 3D: Q/QNI use box_3d (meters); SC uses cube_uv_dist_mm; M uses mm/rpy.
+        conv_3d=("cube_uv_dist_mm" if args.style_3d == "SC"
+                 else "gemini_box3d" if args.style_3d in {"Q", "QNI"}
+                 else "mm_rpy"),
         image_detail=None,
         run_tag=f"qwen_2d{args.style_2d}_3d{args.style_3d}",
     )

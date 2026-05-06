@@ -30,10 +30,11 @@ def main():
                    choices=["A", "B", "C", "G"],
                    help="G = 0..999 grid (default for GPT).")
     p.add_argument("--style-3d", default="MG",
-                   choices=["A", "B", "C", "M", "MG"],
+                   choices=["A", "B", "C", "M", "MG", "SC"],
                    help="MG = mm_direct + 'guess-anyway' directive (default; "
                         "prevents GPT's monocular-3D refusals). "
-                        "M = mm_direct (80% parse). B = CoT. C = detailed spec.")
+                        "M = mm_direct (80% parse). B = CoT. C = detailed spec. "
+                        "SC = simplified cube: center_2d + size_mm + distance_mm.")
     p.add_argument("--out-dir", type=Path, default=None,
                    help="default: outputs/openai_<style2d>_<style3d>")
     p.add_argument("--limit", type=int, default=None,
@@ -73,8 +74,8 @@ def main():
 
     # 2D parser convention depends on the style.
     conv_2d = "xy_999" if args.style_2d == "G" else "xy_pixels"
-    # 3D parser convention: all current GPT styles produce mm_rpy.
-    conv_3d = "mm_rpy"
+    # 3D parser convention: SC uses cube_uv_dist_mm; all others mm_rpy.
+    conv_3d = "cube_uv_dist_mm" if args.style_3d == "SC" else "mm_rpy"
 
     summary = run_model(
         model_name=model_name,

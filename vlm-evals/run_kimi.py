@@ -85,6 +85,7 @@ _CONV_3D = {
     "D": "gemini_box3d",
     "E": "gemini_box3d",
     "K3": "gemini_box3d",   # Kimi-tuned terse; box_3d meters + degrees
+    "SC": "cube_uv_dist_mm",
 }
 
 
@@ -112,7 +113,7 @@ def main():
     )
     p.add_argument(
         "--style-3d", default="K3",
-        choices=["A", "B", "C", "M", "MG", "Q", "QNI", "D", "E", "EI", "K3"],
+        choices=["A", "B", "C", "M", "MG", "Q", "QNI", "D", "E", "EI", "K3", "SC"],
         help="3D prompt style. "
              "'K3' (default) = Kimi-tuned terse: explicit 'no reasoning' "
              "system prompt + one worked example + JSON-only directive. "

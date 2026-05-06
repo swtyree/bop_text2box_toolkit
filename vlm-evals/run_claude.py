@@ -58,11 +58,12 @@ def main():
                    choices=["A", "B", "C", "CL"],
                    help="CL = Claude-specific pixel-coord spec (default).")
     p.add_argument("--style-3d", default="B",
-                   choices=["A", "B", "C", "M"],
+                   choices=["A", "B", "C", "M", "SC"],
                    help="B = CoT with depth/size/orientation steps "
                         "(default; best on 10-query sweep: iou3d=0.067, "
                         "ACD=364mm, 100% parse). "
-                        "C = detailed spec. M = mm_direct.")
+                        "C = detailed spec. M = mm_direct. "
+                        "SC = simplified cube: center_2d + size_mm + distance_mm.")
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--query-ids", type=str, default=None,
@@ -84,9 +85,9 @@ def main():
         f"outputs/claude_{model_tag}_2d{args.style_2d}_3d{args.style_3d}"
     )
 
-    # Claude uses pixel 2D and mm_rpy 3D.
+    # Claude uses pixel 2D; 3D convention depends on style.
     conv_2d = "xy_pixels"
-    conv_3d = "mm_rpy"
+    conv_3d = "cube_uv_dist_mm" if args.style_3d == "SC" else "mm_rpy"
 
     summary = run_model(
         model_name=model_name,

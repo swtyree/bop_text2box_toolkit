@@ -102,7 +102,7 @@ def main() -> None:
     p.add_argument(
         "--style-3d", default="GMD",
         choices=["A", "B", "C", "D", "E", "EI", "M", "MG",
-                 "GM", "GMM", "GME", "GMD", "GMDE"],
+                 "GM", "GMM", "GME", "GMD", "GMDE", "SC"],
         help="3D prompt style. Default 'GMD' = Gemma mm + CoT "
              "deprojection (best on 10-query sweep: parse=1.0, "
              "ACD=492mm vs EI baseline 1022mm). "
@@ -111,7 +111,8 @@ def main() -> None:
              "'GMM' = Gemma direct-in-mm; "
              "'GME' = Gemma with a worked example; "
              "'GMDE' = GMD + depth-calibrated example "
-             "(best ACD 465mm but parse drops to 0.9).",
+             "(best ACD 465mm but parse drops to 0.9). "
+             "'SC' = simplified cube: center_2d + size_mm + distance_mm.",
     )
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--limit", type=int, default=None)
@@ -148,8 +149,12 @@ def main() -> None:
     # Gemini box_3d (meters). The GMM style emits direct-millimetre boxes
     # so we switch the parser convention accordingly.
     conv_2d = "yx_1000"
-    conv_3d = ("mm_rpy" if args.style_3d in ("GMM", "GMD", "GMDE")
-               else "gemini_box3d")
+    if args.style_3d == "SC":
+        conv_3d = "cube_uv_dist_mm"
+    elif args.style_3d in ("GMM", "GMD", "GMDE"):
+        conv_3d = "mm_rpy"
+    else:
+        conv_3d = "gemini_box3d"
 
     summary = run_model(
         model_name=model_name,

@@ -37,12 +37,13 @@ def main():
                         "G = 0..999 grid (used for GPT). "
                         "CL = Claude-style pixel spec.")
     p.add_argument("--style-3d", default="QNI",
-                   choices=["A", "B", "C", "M", "MG", "QNI", "EI"],
+                   choices=["A", "B", "C", "M", "MG", "QNI", "EI", "SC"],
                    help="QNI = concise mm/meters Qwen-style no intrinsics "
                         "(default, works best cross-model). "
                         "EI = Gemini concise + intrinsics (meters). "
                         "M / MG = mm_rpy with/without guess-anyway directive. "
-                        "B = step-by-step CoT (best for Claude).")
+                        "B = step-by-step CoT (best for Claude). "
+                        "SC = simplified cube: center_2d + size_mm + distance_mm.")
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--query-ids", type=str, default=None,
@@ -80,8 +81,14 @@ def main():
 
     # 3D parser convention:
     #   EI    -> gemini_box3d (meters)
+    #   SC    -> cube_uv_dist_mm
     #   QNI / M / MG / A / B / C -> mm_rpy
-    conv_3d = "gemini_box3d" if args.style_3d == "EI" else "mm_rpy"
+    if args.style_3d == "EI":
+        conv_3d = "gemini_box3d"
+    elif args.style_3d == "SC":
+        conv_3d = "cube_uv_dist_mm"
+    else:
+        conv_3d = "mm_rpy"
 
     # Angle unit: QNI/M/MG/A/B/C emit rpy_deg explicitly; EI (box_3d meters)
     # uses degrees by current Gemini convention -- same as how we run Gemini.
