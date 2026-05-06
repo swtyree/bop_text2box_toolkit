@@ -28,11 +28,12 @@ def main():
                    help="D = Gemini-native with Final Answer tag (default). "
                         "E = concise 'Detect ...'.")
     p.add_argument("--style-3d", default="EI",
-                   choices=["A", "B", "C", "D", "E", "EI", "M"],
+                   choices=["A", "B", "C", "D", "E", "EI", "M", "SC"],
                    help="EI = concise box_3d (meters) + intrinsics (default). "
                         "E = concise box_3d meters, no intrinsics. "
                         "M = direct mm/rpy. "
-                        "D = older Gemini native with Final Answer tag.")
+                        "D = older Gemini native with Final Answer tag. "
+                        "SC = simplified cube: center_2d + size_mm + distance_mm.")
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--query-ids", type=str, default=None,
@@ -55,9 +56,14 @@ def main():
 
     # Coordinate convention is decided by style:
     #   2D: D/E -> yx_1000; A/B/C -> xy_pixels
-    #   3D: D/E/EI -> gemini_box3d (meters); A/B/C/M -> mm_rpy
+    #   3D: D/E/EI -> gemini_box3d (meters); SC -> cube_uv_dist_mm; else mm_rpy
     conv_2d = "yx_1000" if args.style_2d in {"D", "E"} else "xy_pixels"
-    conv_3d = "gemini_box3d" if args.style_3d in {"D", "E", "EI"} else "mm_rpy"
+    if args.style_3d in {"D", "E", "EI"}:
+        conv_3d = "gemini_box3d"
+    elif args.style_3d == "SC":
+        conv_3d = "cube_uv_dist_mm"
+    else:
+        conv_3d = "mm_rpy"
 
     summary = run_model(
         model_name=model_name,
